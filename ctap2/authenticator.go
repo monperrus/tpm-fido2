@@ -356,36 +356,53 @@ type credDescriptor struct {
 	Type string `cbor:"type"`
 }
 
-// checkPinUvAuthParam handles the common pinUvAuthParam preamble of
-// makeCredential / getAssertion. It returns uv=true when a valid token was
-// presented.
-func (a *Authenticator) checkPinUvAuthParam(ctx context.Context, setStatus func(byte), p params, kParam, kProto int, cdh []byte, perm byte, rpID string) (bool, error) {
+// pinUvAuth is a request's pinUvAuthParam and protocol.
+type pinUvAuth struct {
+	param []byte
+	proto int
+}
+
+// readPinUvAuth handles the pinUvAuthParam preamble of makeCredential /
+// getAssertion: the zero-length touch probe and the protocol checks. It
+// returns nil when the request has no pinUvAuthParam. The token itself is
+// checked by verifyPinUvAuth, after the parameter and option checks.
+func (a *Authenticator) readPinUvAuth(ctx context.Context, setStatus func(byte), p params, kParam, kProto int) (*pinUvAuth, error) {
 	raw, present := p[kParam]
 	if !present {
-		return false, nil
+		return nil, nil
 	}
 	var param []byte
 	if err := cbor.Unmarshal(raw, &param); err != nil {
-		return false, ErrCBORUnexpectedType
+		return nil, ErrCBORUnexpectedType
 	}
 	if len(param) == 0 {
 		// Platform probing for a touch (authenticator selection).
 		if err := a.userPresence(ctx, setStatus, "Use this tpm-fido2 security key?"); err != nil {
-			return false, err
+			return nil, err
 		}
 		if a.store.State.PINHash == nil {
-			return false, ErrPINNotSet
+			return nil, ErrPINNotSet
 		}
-		return false, ErrPINInvalid
+		return nil, ErrPINInvalid
 	}
 	proto, err := p.int(kProto, true)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	if _, ok := pinProtocols[proto]; !ok {
-		return false, ErrInvalidParameter
+		return nil, ErrInvalidParameter
 	}
-	if err := a.verifyToken(proto, cdh, param, perm, rpID); err != nil {
+	return &pinUvAuth{param: param, proto: proto}, nil
+}
+
+// verifyPinUvAuth checks a pinUvAuthParam against the pinUvAuthToken, which
+// CTAP does after the parameter and option checks (a successful check can tie
+// the token to the RP). It returns uv=true when a valid token was presented.
+func (a *Authenticator) verifyPinUvAuth(pua *pinUvAuth, cdh []byte, perm byte, rpID string) (bool, error) {
+	if pua == nil {
+		return false, nil
+	}
+	if err := a.verifyToken(pua.proto, cdh, pua.param, perm, rpID); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -427,7 +444,7 @@ func (a *Authenticator) makeCredential(ctx context.Context, p params, setStatus 
 		return nil, ErrInvalidParameter // enterprise attestation unsupported
 	}
 
-	uv, err := a.checkPinUvAuthParam(ctx, setStatus, p, 8, 9, cdh, permMC, rp.ID)
+	pua, err := a.readPinUvAuth(ctx, setStatus, p, 8, 9)
 	if err != nil {
 		return nil, err
 	}
@@ -444,11 +461,15 @@ func (a *Authenticator) makeCredential(ctx context.Context, p params, setStatus 
 	if v, ok := opts["up"]; ok && !v {
 		return nil, ErrInvalidOption
 	}
-	if opts["uv"] && !uv {
+	if opts["uv"] && pua == nil {
 		return nil, ErrInvalidOption // no built-in user verification
 	}
-	if !uv && a.store.State.PINHash != nil && rk {
+	if pua == nil && a.store.State.PINHash != nil && rk {
 		return nil, ErrPUATRequired
+	}
+	uv, err := a.verifyPinUvAuth(pua, cdh, permMC, rp.ID)
+	if err != nil {
+		return nil, err
 	}
 
 	credProtect := 0
@@ -607,11 +628,11 @@ func (a *Authenticator) getAssertion(ctx context.Context, p params, setStatus fu
 	if _, err := p.decode(5, &opts, false); err != nil {
 		return nil, err
 	}
-	uv, err := a.checkPinUvAuthParam(ctx, setStatus, p, 6, 7, cdh, permGA, rpID)
+	pua, err := a.readPinUvAuth(ctx, setStatus, p, 6, 7)
 	if err != nil {
 		return nil, err
 	}
-	if opts["uv"] && !uv {
+	if opts["uv"] && pua == nil {
 		return nil, ErrUnsupportedOption
 	}
 	if _, ok := opts["rk"]; ok {
@@ -620,6 +641,10 @@ func (a *Authenticator) getAssertion(ctx context.Context, p params, setStatus fu
 	up := true
 	if v, ok := opts["up"]; ok {
 		up = v
+	}
+	uv, err := a.verifyPinUvAuth(pua, cdh, permGA, rpID)
+	if err != nil {
+		return nil, err
 	}
 
 	var hmacIn *hmacSecretInput
