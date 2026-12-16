@@ -26,6 +26,7 @@ from fido2.server import Fido2Server
 from fido2.utils import websafe_decode
 from fido2.webauthn import (
     PublicKeyCredentialDescriptor,
+    PublicKeyCredentialParameters,
     PublicKeyCredentialRpEntity,
     PublicKeyCredentialType,
     PublicKeyCredentialUserEntity,
@@ -87,6 +88,23 @@ def main() -> None:
     res = client.get_assertion(opts.public_key).get_response(0)
     server.authenticate_complete(state, [sf_cred], res)
     check("non-resident login verified by RP", True)
+
+    # 1b. ES384, offered only when the TPM supports P-384 with SHA-384
+    if any(a.get("alg") == -35 for a in info.algorithms):
+        es384 = Fido2Server(RP)
+        es384.allowed_algorithms = [
+            PublicKeyCredentialParameters(type=PublicKeyCredentialType.PUBLIC_KEY, alg=alg) for alg in (-35, -7)
+        ]
+        opts, state = es384.register_begin(
+            PublicKeyCredentialUserEntity(id=b"es384-user", name="es384"), user_verification="discouraged"
+        )
+        cred = es384.register_complete(state, client.make_credential(opts.public_key)).credential_data
+        check("ES384 chosen when listed first", cred.public_key[3] == -35, str(cred.public_key.get(3)))
+        opts, state = es384.authenticate_begin([cred], user_verification="discouraged")
+        es384.authenticate_complete(state, [cred], client.get_assertion(opts.public_key).get_response(0))
+        check("ES384 login verified by RP", True)
+    else:
+        print("SKIP ES384: the TPM lacks P-384 with SHA-384")
 
     # 2. set PIN, then passkeys with UV
     ClientPin(ctap).set_pin(PIN)

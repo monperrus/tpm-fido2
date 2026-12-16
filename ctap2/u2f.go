@@ -7,7 +7,6 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/binary"
@@ -17,6 +16,8 @@ import (
 	"math/big"
 	"sync"
 	"time"
+
+	"github.com/monperrus/tpm-fido2/tpmkey"
 )
 
 // U2F status words.
@@ -134,7 +135,7 @@ func (a *Authenticator) u2fRegister(data []byte) []byte {
 		return sw(nil, swConditionsNotMet)
 	}
 	bind := a.binding(app)
-	tpmID, pub, err := a.keys.NewKey(bind, 1)
+	tpmID, pub, err := a.keys.NewKey(tpmkey.ES256, bind, 1)
 	if err != nil {
 		log.Printf("u2f register: %v", err)
 		return sw(nil, swWrongData)
@@ -157,8 +158,7 @@ func (a *Authenticator) u2fRegister(data []byte) []byte {
 	msg.Write(chal)
 	msg.Write(kh)
 	msg.Write(pubRaw)
-	digest := sha256.Sum256(msg.Bytes())
-	sig, err := a.keys.Sign(tpmID, bind, digest[:])
+	sig, err := a.keys.Sign(tpmID, bind, msg.Bytes())
 	if err != nil {
 		log.Printf("u2f register sign: %v", err)
 		return sw(nil, swWrongData)
@@ -182,6 +182,9 @@ func (a *Authenticator) u2fAuthenticate(p1 byte, data []byte) []byte {
 	tpmID := a.unwrapID(bind, kh)
 	if tpmID == nil {
 		return sw(nil, swWrongData)
+	}
+	if alg, err := tpmkey.Algorithm(tpmID); err != nil || alg != tpmkey.ES256 {
+		return sw(nil, swWrongData) // U2F only defines P-256 keys
 	}
 	var flags byte
 	switch p1 {
@@ -208,8 +211,7 @@ func (a *Authenticator) u2fAuthenticate(p1 byte, data []byte) []byte {
 	msg.WriteByte(flags)
 	_ = binary.Write(&msg, binary.BigEndian, counter)
 	msg.Write(chal)
-	digest := sha256.Sum256(msg.Bytes())
-	sig, err := a.keys.Sign(tpmID, bind, digest[:])
+	sig, err := a.keys.Sign(tpmID, bind, msg.Bytes())
 	if err != nil {
 		log.Printf("u2f sign: %v", err)
 		return sw(nil, swWrongData)
@@ -229,7 +231,7 @@ type tpmSigner struct {
 
 func (s *tpmSigner) Public() crypto.PublicKey { return s.pub }
 func (s *tpmSigner) Sign(_ io.Reader, digest []byte, _ crypto.SignerOpts) ([]byte, error) {
-	return s.a.keys.Sign(s.tpmID, s.bind, digest)
+	return s.a.keys.SignDigest(s.tpmID, s.bind, digest)
 }
 
 // selfSignedCert makes a per-credential self-signed attestation certificate,

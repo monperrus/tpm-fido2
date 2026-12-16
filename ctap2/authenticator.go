@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -29,8 +30,11 @@ var AAGUID = [16]byte{0x74, 0x70, 0x6d, 0x2d, 0x66, 0x69, 0x64, 0x6f, 0x32, 0x00
 
 // Keys is the TPM key service.
 type Keys interface {
-	NewKey(binding []byte, flags byte) ([]byte, *ecdsa.PublicKey, error)
-	Sign(id, binding, digest []byte) ([]byte, error)
+	NewKey(alg tpmkey.Alg, binding []byte, flags byte) ([]byte, *ecdsa.PublicKey, error)
+	// Sign hashes msg with the key's hash and signs it (ASN.1 DER).
+	Sign(id, binding, msg []byte) ([]byte, error)
+	// SignDigest signs a digest made with the key's hash.
+	SignDigest(id, binding, digest []byte) ([]byte, error)
 	HMAC(data []byte) ([]byte, error)
 }
 
@@ -50,6 +54,7 @@ type Authenticator struct {
 	keys     Keys
 	store    *store.Store
 	presence Presence
+	algs     []tpmkey.Alg // offered for new credentials, most preferred first
 
 	macKey        []byte // credential ID tags
 	hmacSecretKey []byte // hmac-secret CredRandom derivation
@@ -73,10 +78,13 @@ type Authenticator struct {
 	Debug bool
 }
 
-// New creates an Authenticator. It derives its software keys from the TPM's
-// HMAC secret.
-func New(keys Keys, st *store.Store, presence Presence) (*Authenticator, error) {
-	a := &Authenticator{keys: keys, store: st, presence: presence}
+// New creates an Authenticator that offers algs (most preferred first) for new
+// credentials. It derives its software keys from the TPM's HMAC secret.
+func New(keys Keys, st *store.Store, presence Presence, algs []tpmkey.Alg) (*Authenticator, error) {
+	if len(algs) == 0 {
+		return nil, errors.New("no credential algorithm enabled")
+	}
+	a := &Authenticator{keys: keys, store: st, presence: presence, algs: algs}
 	var err error
 	if a.macKey, err = keys.HMAC([]byte("tpm-fido2 credential id mac v1")); err != nil {
 		return nil, err
@@ -239,6 +247,10 @@ func (p params) bytes(k int, required bool) ([]byte, error) {
 }
 
 func (a *Authenticator) getInfo() map[int]any {
+	algs := make([]map[string]any, len(a.algs))
+	for i, alg := range a.algs {
+		algs[i] = map[string]any{"alg": int(alg), "type": "public-key"}
+	}
 	return map[int]any{
 		1: []string{"U2F_V2", "FIDO_2_0", "FIDO_2_1"},
 		2: []string{"credProtect", "hmac-secret"},
@@ -252,12 +264,12 @@ func (a *Authenticator) getInfo() map[int]any {
 			"pinUvAuthToken":   true,
 			"makeCredUvNotRqd": true,
 		},
-		5:    1200,
+		5:    ctaphid.MaxMsgSize,
 		6:    []int{2, 1},
 		7:    8,
-		8:    256,
+		8:    maxCredentialIDLen,
 		9:    []string{"usb"},
-		10:   []map[string]any{{"alg": -7, "type": "public-key"}},
+		10:   algs,
 		0x0c: false,
 		0x0d: minPINLength,
 		0x0e: 1,
@@ -294,6 +306,10 @@ func (a *Authenticator) binding(rpIDHash []byte) []byte {
 
 const tagLen = 16
 
+// maxCredentialIDLen bounds credential IDs (getInfo maxCredentialIdLength):
+// platforms drop longer IDs from allow and exclude lists.
+const maxCredentialIDLen = 512
+
 func (a *Authenticator) tag(binding, tpmID []byte) []byte {
 	m := hmac.New(sha256.New, a.macKey)
 	m.Write(binding)
@@ -327,10 +343,22 @@ func credProtectOf(tpmID []byte) int {
 	return int(f)
 }
 
-func coseES256(pub *ecdsa.PublicKey) map[int]any {
-	x := pub.X.FillBytes(make([]byte, 32))
-	y := pub.Y.FillBytes(make([]byte, 32))
-	return map[int]any{1: 2, 3: -7, -1: 1, -2: x, -3: y}
+// coseCurves maps credential algorithms to COSE EC2 curves.
+var coseCurves = map[tpmkey.Alg]int{tpmkey.ES256: 1, tpmkey.ES384: 2}
+
+// cosePublicKey encodes a credential public key as a COSE_Key, with
+// fixed-size coordinates as WebAuthn requires.
+func cosePublicKey(alg tpmkey.Alg, pub *ecdsa.PublicKey) (map[int]any, error) {
+	crv, ok := coseCurves[alg]
+	if !ok {
+		return nil, fmt.Errorf("no COSE curve for %v", alg)
+	}
+	b, err := pub.Bytes() // 0x04 || X || Y
+	if err != nil {
+		return nil, err
+	}
+	n := (len(b) - 1) / 2
+	return map[int]any{1: 2, 3: int(alg), -1: crv, -2: b[1 : 1+n], -3: b[1+n:]}, nil
 }
 
 const (
@@ -404,11 +432,8 @@ func (a *Authenticator) makeCredential(ctx context.Context, p params, setStatus 
 	if _, err := p.decode(3, &user, true); err != nil {
 		return nil, err
 	}
-	var algs []struct {
-		Alg  int    `cbor:"alg"`
-		Type string `cbor:"type"`
-	}
-	if _, err := p.decode(4, &algs, true); err != nil {
+	var credParams []credParam
+	if _, err := p.decode(4, &credParams, true); err != nil {
 		return nil, err
 	}
 	var exclude []credDescriptor
@@ -431,14 +456,9 @@ func (a *Authenticator) makeCredential(ctx context.Context, p params, setStatus 
 	if err != nil {
 		return nil, err
 	}
-	es256 := false
-	for _, al := range algs {
-		if al.Type == "public-key" && al.Alg == -7 {
-			es256 = true
-		}
-	}
-	if !es256 {
-		return nil, ErrUnsupportedAlgorithm
+	alg, err := a.chooseAlg(credParams)
+	if err != nil {
+		return nil, err
 	}
 	rk := opts["rk"]
 	if v, ok := opts["up"]; ok && !v {
@@ -503,11 +523,18 @@ func (a *Authenticator) makeCredential(ctx context.Context, p params, setStatus 
 	if level == 0 {
 		level = 1
 	}
-	tpmID, pub, err := a.keys.NewKey(bind, byte(level))
+	tpmID, pub, err := a.keys.NewKey(alg, bind, byte(level))
 	if err != nil {
 		return nil, err
 	}
 	credID := a.wrapID(bind, tpmID)
+	if len(credID) > maxCredentialIDLen {
+		return nil, fmt.Errorf("%v credential ID too long (%d bytes)", alg, len(credID))
+	}
+	key, err := cosePublicKey(alg, pub)
+	if err != nil {
+		return nil, err
+	}
 	if rk {
 		if err := a.store.Put(store.Credential{
 			ID: credID, RPID: rp.ID, RPName: rp.Name, UserID: user.ID,
@@ -543,7 +570,7 @@ func (a *Authenticator) makeCredential(ctx context.Context, p params, setStatus 
 	ad.Write(AAGUID[:])
 	_ = binary.Write(&ad, binary.BigEndian, uint16(len(credID)))
 	ad.Write(credID)
-	pk, _ := encMode.Marshal(coseES256(pub))
+	pk, _ := encMode.Marshal(key)
 	ad.Write(pk)
 	if len(extOut) > 0 {
 		e, _ := encMode.Marshal(extOut)
@@ -551,16 +578,40 @@ func (a *Authenticator) makeCredential(ctx context.Context, p params, setStatus 
 	}
 	authData := ad.Bytes()
 
-	digest := sha256.Sum256(append(bytes.Clone(authData), cdh...))
-	sig, err := a.keys.Sign(tpmID, bind, digest[:])
+	sig, err := a.keys.Sign(tpmID, bind, append(bytes.Clone(authData), cdh...))
 	if err != nil {
 		return nil, err
 	}
 	return map[int]any{
 		1: "packed",
 		2: authData,
-		3: map[string]any{"alg": -7, "sig": sig},
+		3: map[string]any{"alg": int(alg), "sig": sig},
 	}, nil
+}
+
+// credParam is a PublicKeyCredentialParameters entry; nil marks a missing
+// member.
+type credParam struct {
+	Type *string `cbor:"type"`
+	Alg  *int    `cbor:"alg"`
+}
+
+// chooseAlg returns the first offered algorithm in the RP's order of
+// preference, after checking every entry (CTAP 2.1 §6.1.2 step 3).
+func (a *Authenticator) chooseAlg(params []credParam) (tpmkey.Alg, error) {
+	var chosen tpmkey.Alg
+	for _, p := range params {
+		if p.Type == nil || (*p.Type == "public-key" && p.Alg == nil) {
+			return 0, ErrInvalidCBOR
+		}
+		if chosen == 0 && *p.Type == "public-key" && slices.Contains(a.algs, tpmkey.Alg(*p.Alg)) {
+			chosen = tpmkey.Alg(*p.Alg)
+		}
+	}
+	if chosen == 0 {
+		return 0, ErrUnsupportedAlgorithm
+	}
+	return chosen, nil
 }
 
 type assertionCred struct {
@@ -754,8 +805,7 @@ func (a *Authenticator) assert(pa *pendingAssertions, i int, discoverable bool) 
 		ad.Write(e)
 	}
 	authData := ad.Bytes()
-	digest := sha256.Sum256(append(bytes.Clone(authData), pa.cdh...))
-	sig, err := a.keys.Sign(c.tpmID, pa.bind, digest[:])
+	sig, err := a.keys.Sign(c.tpmID, pa.bind, append(bytes.Clone(authData), pa.cdh...))
 	if errors.Is(err, tpmkey.ErrInvalidCredential) {
 		return nil, ErrInvalidCredential
 	}

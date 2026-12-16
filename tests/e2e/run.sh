@@ -39,4 +39,16 @@ if command -v fido2-cred >/dev/null; then
 	fido2-assert -G -h -i as_in -o as_out "$dev" || fail "libfido2 get assertion"
 	fido2-assert -V -h -i as_out cred_pub es256 || fail "libfido2 verify assertion"
 	echo "PASS libfido2 resident credential + hmac-secret"
+
+	if fido2-token -I "$dev" | grep -q 'es384 (public-key)'; then
+		{ cat cdh; echo example.org; echo carol; head -c16 /dev/urandom | base64; } >cred384_in
+		fido2-cred -M -i cred384_in -o cred384_out "$dev" es384 || fail "libfido2 make ES384 credential"
+		fido2-cred -V -i cred384_out -o cred384_pub es384 || fail "libfido2 verify ES384 credential"
+		{ cat cdh; echo example.org; sed -n 5p cred384_out; } >as384_in
+		fido2-assert -G -i as384_in -o as384_out "$dev" || fail "libfido2 get ES384 assertion"
+		fido2-assert -V -i as384_out cred384_pub es384 || fail "libfido2 verify ES384 assertion"
+		echo "PASS libfido2 ES384 credential"
+	else
+		echo "SKIP libfido2 ES384: the TPM lacks P-384 with SHA-384"
+	fi
 fi

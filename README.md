@@ -15,7 +15,8 @@ Features:
   `pinUvAuthToken` with permissions and RP binding, retry counter)
 - credential management (list, rename, delete passkeys)
 - extensions: `credProtect`, `hmac-secret` (WebAuthn `prf`)
-- ES256 (P-256) keys created and used inside the TPM; nothing secret is ever on disk
+- ES256 (P-256) and, when the TPM supports P-384 with SHA-384, ES384 (P-384)
+  keys created and used inside the TPM; nothing secret is ever on disk
 - user presence: a pinentry Allow/Deny dialog stands in for the touch sensor
 - `authenticatorReset` really invalidates every credential, discoverable or not
 
@@ -46,13 +47,16 @@ Do not run it as root.
 ## Usage
 
 ```
-tpm-fido2 [-tpm /dev/tpmrm0] [-state ~/.local/share/tpm-fido2/state] [-pinentry PATH]
+tpm-fido2 [-tpm /dev/tpmrm0] [-state ~/.local/share/tpm-fido2/state] [-pinentry PATH] [-algorithms es384,es256]
 ```
 
 It runs in the foreground until interrupted and prints the hidraw node once
 ready. Only one instance can use a state file (it is locked); `-debug` logs
 every CTAP request and its status code, which is what to attach to a bug
-report. As a systemd user service:
+report. `-algorithms` limits the algorithms offered for new credentials
+(default: all the TPM supports; naming one it lacks stops startup);
+credentials already created keep working whatever it says. As a systemd user
+service:
 
 ```
 install -D tpm-fido2 ~/.local/bin/tpm-fido2
@@ -75,18 +79,27 @@ Manage it like any security key, e.g. `fido2-token -I /dev/hidrawN`,
   (CTAP status `0x19`, credential excluded): the site lists its known
   credentials and the authenticator refuses a duplicate, as a hardware key
   does. Signing in with the existing passkey works in any browser.
+- Registering fails on a site that prefers ES384 (Chrome 154–157 reject ES384
+  keys; py_webauthn 3.0.1 cannot verify them): run with `-algorithms es256`.
 
 ## Design
 
 - **Credential keys.** Per credential, a random 16-byte seed; a storage primary
   key is derived in the owner hierarchy from a template whose unique field is
-  `HKDF(seed, flags || binding)`, and a P-256 signing child key is created under
-  it (the scheme of tpm-fido). `binding = SHA-256(epoch || rpIdHash)`. The
-  credential ID is `version || flags || seed || TPM private || TPM public || tag`
-  (252 bytes: short enough to double as a U2F key handle). Loading it for another RP,
-  after a reset (new epoch), with altered flags (credProtect level), or on
-  another TPM fails. `tag` is an HMAC keyed from the TPM that rejects foreign
-  IDs without a TPM round trip (each TPM operation takes ~0.4 s).
+  `HKDF(seed, flags || binding)`, and a P-256 (ES256) or P-384 (ES384) signing
+  child key is created under it (the scheme of tpm-fido).
+  `binding = SHA-256(epoch || rpIdHash)`. The credential ID is
+  `version || flags || seed || TPM private || TPM public || tag` (252 bytes for
+  ES256, short enough to double as a U2F key handle; 300 bytes for ES384,
+  which U2F cannot use). Loading it for another RP, after a reset (new epoch),
+  with altered flags (credProtect level), or on another TPM fails. `tag` is an
+  HMAC keyed from the TPM that rejects foreign IDs without a TPM round trip
+  (each TPM operation takes ~0.4 s).
+- **Algorithms.** At startup `TPM2_TestParms` asks the TPM which algorithms it
+  supports. Every TPM has ES256; ES384 needs P-384 with SHA-384 (most TPMs
+  since about 2022, but not Intel PTT before 11th gen or AMD fTPM 3.x). A new
+  credential gets the first offered algorithm in the site's order of
+  preference.
 - **TPM secret.** A keyed-hash primary with a fixed template is a non-exportable
   HMAC key fixed by the TPM owner seed; it derives the ID-tag key, the
   hmac-secret key and the state encryption key.
@@ -115,6 +128,9 @@ Manage it like any security key, e.g. `fido2-token -I /dev/hidrawN`,
 - Keys cannot be exported or backed up. Clearing the TPM (`tpm2_clear`, BIOS
   "clear TPM") or losing the state file destroys all credentials: always
   register a second authenticator.
+- Keys never leave the TPM, so algorithms the TPM cannot do are not offered:
+  there is no ES512 (client TPMs lack P-521), and ML-DSA will come once TPMs
+  implement it (TPM 2.0 Library version 185).
 - Like any software confirmation dialog, the pinentry prompt can be clicked by
   malware running as your user (on X11 in particular). The TPM protects against
   key theft, not against a compromised session. Service isolation alone does

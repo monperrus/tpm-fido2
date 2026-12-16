@@ -51,13 +51,15 @@ const (
 	broadcastCID = 0xffffffff
 	initDataLen  = ReportLen - 7
 	contDataLen  = ReportLen - 5
-	maxMsgSize   = initDataLen + 128*contDataLen // 7609
 
 	capWink = 0x01
 	capCBOR = 0x04
 
 	msgTimeout = 500 * time.Millisecond
 )
+
+// MaxMsgSize is the largest message payload CTAPHID can carry.
+const MaxMsgSize = initDataLen + 128*contDataLen // 7609
 
 // Device reads and writes raw 64-byte HID reports.
 type Device interface {
@@ -259,7 +261,7 @@ func (s *Server) Run(ctx context.Context) error {
 				s.writeError(cid, ErrChannelBusy)
 				continue
 			}
-			if bcnt > maxMsgSize {
+			if bcnt > MaxMsgSize {
 				s.writeError(cid, ErrInvalidLen)
 				continue
 			}

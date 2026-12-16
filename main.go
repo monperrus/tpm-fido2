@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -36,6 +37,7 @@ func main() {
 	statePath := flag.String("state", defaultStatePath(), "encrypted state file (passkeys, PIN, counter)")
 	pinentry := flag.String("pinentry", "", "pinentry program for presence prompts (default: auto-detect a GUI pinentry)")
 	name := flag.String("name", "tpm-fido2", "HID device name")
+	algorithms := flag.String("algorithms", "", "comma-separated algorithms offered for new credentials: "+algNames(tpmkey.Algs)+" (default: all the TPM supports)")
 	debug := flag.Bool("debug", false, "log every CTAP request and its status (contains RP and user names)")
 	autoPresence := flag.Bool("insecure-auto-presence", false, "approve every request without asking (TESTING ONLY)")
 	flag.Usage = func() {
@@ -45,12 +47,57 @@ func main() {
 	flag.Parse()
 	log.SetFlags(0)
 
-	if err := run(*tpmPath, *statePath, *pinentry, *name, *autoPresence, *debug); err != nil {
+	if err := run(*tpmPath, *statePath, *pinentry, *name, *algorithms, *autoPresence, *debug); err != nil {
 		log.Fatalf("tpm-fido2: %v", err)
 	}
 }
 
-func run(tpmPath, statePath, pinentryPath, name string, autoPresence, debug bool) error {
+func algNames(algs []tpmkey.Alg) string {
+	names := make([]string, len(algs))
+	for i, alg := range algs {
+		names[i] = alg.String()
+	}
+	return strings.Join(names, ", ")
+}
+
+// enabledAlgorithms returns the algorithms to offer for new credentials: the
+// ones named in list (comma-separated), or every one the TPM supports.
+func enabledAlgorithms(tpm *tpmkey.TPM, list string) ([]tpmkey.Alg, error) {
+	want := map[tpmkey.Alg]bool{}
+	if list != "" {
+		for _, name := range strings.Split(list, ",") {
+			alg, err := tpmkey.ParseAlg(strings.TrimSpace(name))
+			if err != nil {
+				return nil, fmt.Errorf("-algorithms: %w (choose from %s)", err, algNames(tpmkey.Algs))
+			}
+			want[alg] = true
+		}
+	}
+	var algs []tpmkey.Alg
+	for _, alg := range tpmkey.Algs {
+		if list != "" && !want[alg] {
+			continue
+		}
+		ok, err := tpm.Supports(alg)
+		if err != nil {
+			return nil, fmt.Errorf("check TPM support for %v: %w", alg, err)
+		}
+		switch {
+		case ok:
+			algs = append(algs, alg)
+		case list != "":
+			return nil, fmt.Errorf("-algorithms: this TPM does not support %v (%s)", alg, alg.Description())
+		default:
+			log.Printf("tpm-fido2: %v not offered: this TPM does not support %s", alg, alg.Description())
+		}
+	}
+	if len(algs) == 0 {
+		return nil, fmt.Errorf("this TPM supports none of %s", algNames(tpmkey.Algs))
+	}
+	return algs, nil
+}
+
+func run(tpmPath, statePath, pinentryPath, name, algList string, autoPresence, debug bool) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -65,6 +112,10 @@ func run(tpmPath, statePath, pinentryPath, name string, autoPresence, debug bool
 		return fmt.Errorf("open TPM: %w", err)
 	}
 	defer tpm.Close()
+	algs, err := enabledAlgorithms(tpm, algList)
+	if err != nil {
+		return err
+	}
 	key, err := ctap2.StateKey(tpm)
 	if err != nil {
 		return fmt.Errorf("derive state key: %w", err)
@@ -79,7 +130,7 @@ func run(tpmPath, statePath, pinentryPath, name string, autoPresence, debug bool
 		log.Printf("WARNING: --insecure-auto-presence: every request is approved without asking")
 		pres = presence.Auto{}
 	}
-	auth, err := ctap2.New(tpm, st, pres)
+	auth, err := ctap2.New(tpm, st, pres, algs)
 	if err != nil {
 		return err
 	}

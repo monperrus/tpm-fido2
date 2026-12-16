@@ -8,10 +8,10 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/x509"
 	"encoding/binary"
 	"fmt"
-	"math/big"
 	"path/filepath"
 	"testing"
 	"time"
@@ -59,11 +59,21 @@ func newEnv(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	pres := &fakePresence{answer: true}
-	a, err := New(k, st, pres)
+	a, err := New(k, st, pres, tpmkey.Algs)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return &env{t: t, a: a, pres: pres, tpm: k, path: path}
+}
+
+// offer restarts the authenticator on the same TPM and state, offering algs.
+func (e *env) offer(algs ...tpmkey.Alg) {
+	e.t.Helper()
+	a, err := New(e.tpm, e.a.store, e.pres, algs)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.a = a
 }
 
 // call sends a CTAP2 command and decodes the response map.
@@ -111,8 +121,47 @@ type authData struct {
 	flags    byte
 	counter  uint32
 	credID   []byte
+	alg      int
 	pub      *ecdsa.PublicKey
 	ext      map[string]cbor.RawMessage
+}
+
+// parseCOSEKey checks a credential COSE_Key and returns its public key.
+func parseCOSEKey(t *testing.T, k coseKey) *ecdsa.PublicKey {
+	t.Helper()
+	params := map[int]struct {
+		crv   int
+		curve elliptic.Curve
+		size  int
+	}{
+		-7:  {1, elliptic.P256(), 32},
+		-35: {2, elliptic.P384(), 48},
+	}
+	p, ok := params[k.Alg]
+	if !ok || k.Kty != 2 || k.Crv != p.crv || len(k.X) != p.size || len(k.Y) != p.size {
+		t.Fatalf("bad COSE key: kty %d alg %d crv %d, %d+%d coordinate bytes", k.Kty, k.Alg, k.Crv, len(k.X), len(k.Y))
+	}
+	pub, err := ecdsa.ParseUncompressedPublicKey(p.curve, append(append([]byte{4}, k.X...), k.Y...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pub
+}
+
+// verifySig checks a DER ECDSA signature over msg with the curve's hash.
+func verifySig(pub *ecdsa.PublicKey, msg, sig []byte) bool {
+	var d []byte
+	switch pub.Curve {
+	case elliptic.P256():
+		h := sha256.Sum256(msg)
+		d = h[:]
+	case elliptic.P384():
+		h := sha512.Sum384(msg)
+		d = h[:]
+	default:
+		return false
+	}
+	return ecdsa.VerifyASN1(pub, d, sig)
 }
 
 func parseAuthData(t *testing.T, b []byte) authData {
@@ -130,7 +179,8 @@ func parseAuthData(t *testing.T, b []byte) authData {
 			t.Fatal(err)
 		}
 		rest = rest[dec.NumBytesRead():]
-		ad.pub = &ecdsa.PublicKey{Curve: elliptic.P256(), X: new(big.Int).SetBytes(k.X), Y: new(big.Int).SetBytes(k.Y)}
+		ad.alg = k.Alg
+		ad.pub = parseCOSEKey(t, k)
 	}
 	if ad.flags&flagED != 0 {
 		if err := cbor.Unmarshal(rest, &ad.ext); err != nil {
@@ -145,20 +195,33 @@ func cdh() []byte { b := make([]byte, 32); _, _ = rand.Read(b); return b }
 type mcOpts struct {
 	rp, user string
 	rk       bool
+	params   []map[string]any // pubKeyCredParams, default ES256
 	exclude  [][]byte
 	ext      map[string]any
 	token    []byte
 	proto    int
 }
 
+// pkParams builds pubKeyCredParams listing algs in order.
+func pkParams(algs ...int) []map[string]any {
+	l := make([]map[string]any, len(algs))
+	for i, alg := range algs {
+		l[i] = map[string]any{"type": "public-key", "alg": alg}
+	}
+	return l
+}
+
 func (e *env) makeCredential(o mcOpts) (Status, authData, []byte) {
 	e.t.Helper()
 	c := cdh()
+	if o.params == nil {
+		o.params = pkParams(-7)
+	}
 	req := map[int]any{
 		1: c,
 		2: map[string]any{"id": o.rp, "name": o.rp},
 		3: map[string]any{"id": []byte(o.user), "name": o.user, "displayName": "User " + o.user},
-		4: []map[string]any{{"type": "public-key", "alg": -7}},
+		4: o.params,
 	}
 	if o.rk {
 		req[7] = map[string]bool{"rk": true}
@@ -189,8 +252,12 @@ func (e *env) makeCredential(o mcOpts) (Status, authData, []byte) {
 	att := get[map[string]cbor.RawMessage](e.t, m, 3)
 	var sig []byte
 	_ = cbor.Unmarshal(att["sig"], &sig)
-	d := sha256.Sum256(append(bytes.Clone(raw), c...))
-	if !ecdsa.VerifyASN1(ad.pub, d[:], sig) {
+	var attAlg int
+	_ = cbor.Unmarshal(att["alg"], &attAlg)
+	if attAlg != ad.alg {
+		e.t.Fatalf("attestation alg %d, credential alg %d", attAlg, ad.alg)
+	}
+	if !verifySig(ad.pub, append(bytes.Clone(raw), c...), sig) {
 		e.t.Fatal("attestation signature invalid")
 	}
 	h := sha256.Sum256([]byte(o.rp))
@@ -230,8 +297,7 @@ func (e *env) verifyAssertion(m map[int]cbor.RawMessage, c []byte, pub *ecdsa.Pu
 			e.t.Fatal(err)
 		}
 	}
-	d := sha256.Sum256(append(bytes.Clone(raw), c...))
-	if !ecdsa.VerifyASN1(pub, d[:], sig) {
+	if !verifySig(pub, append(bytes.Clone(raw), c...), sig) {
 		e.t.Fatal("assertion signature invalid")
 	}
 	as := assertion{credID: id, ad: parseAuthData(e.t, raw)}
@@ -349,6 +415,17 @@ func TestGetInfo(t *testing.T) {
 	if !bytes.Equal(get[[]byte](t, m, 3), AAGUID[:]) {
 		t.Fatal("aaguid")
 	}
+	if algs := get[[]credAlg](t, m, 10); fmt.Sprint(algs) != "[{-35 public-key} {-7 public-key}]" {
+		t.Fatalf("algorithms %v", algs)
+	}
+	if get[int](t, m, 8) != 512 || get[int](t, m, 5) != 7609 {
+		t.Fatalf("maxCredentialIdLength %d, maxMsgSize %d", get[int](t, m, 8), get[int](t, m, 5))
+	}
+}
+
+type credAlg struct {
+	Alg  int    `cbor:"alg"`
+	Type string `cbor:"type"`
 }
 
 func contains(l []string, s string) bool {
@@ -575,7 +652,7 @@ func TestCredentialManagement(t *testing.T) {
 	_, tok := e.token(2, "1234", permMC, "example.com")
 	_, a1, _ := e.makeCredential(mcOpts{rp: "example.com", user: "alice", rk: true, token: tok, proto: 2})
 	_, tok = e.token(2, "1234", permMC, "other.org")
-	_, _, _ = e.makeCredential(mcOpts{rp: "other.org", user: "bob", rk: true, token: tok, proto: 2})
+	_, b1, _ := e.makeCredential(mcOpts{rp: "other.org", user: "bob", rk: true, params: pkParams(-35), token: tok, proto: 2})
 
 	_, tok = e.token(2, "1234", permCM, "")
 	cm := func(sub int, sp map[int]any) (Status, map[int]cbor.RawMessage) {
@@ -615,8 +692,17 @@ func TestCredentialManagement(t *testing.T) {
 	}
 	var pk coseKey
 	_ = cbor.Unmarshal(m[8], &pk)
-	if new(big.Int).SetBytes(pk.X).Cmp(a1.pub.X) != 0 {
+	if !parseCOSEKey(t, pk).Equal(a1.pub) {
 		t.Fatal("public key mismatch")
+	}
+	h2 := sha256.Sum256([]byte("other.org"))
+	st, m = cm(4, map[int]any{1: h2[:]})
+	if st != 0 {
+		t.Fatalf("enumerate other.org: %x", byte(st))
+	}
+	_ = cbor.Unmarshal(m[8], &pk)
+	if pk.Alg != -35 || !parseCOSEKey(t, pk).Equal(b1.pub) {
+		t.Fatal("ES384 public key mismatch")
 	}
 	// update user info
 	if st, _ := cm(7, map[int]any{2: map[string]any{"id": a1.credID, "type": "public-key"}, 3: map[string]any{"id": []byte("alice"), "name": "alice2"}}); st != 0 {
@@ -662,7 +748,7 @@ func TestStatePersistsAcrossRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a2, err := New(e.tpm, st, e.pres)
+	a2, err := New(e.tpm, st, e.pres, tpmkey.Algs)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -758,8 +844,93 @@ func certSigLen(b []byte) int {
 
 func TestCredentialIDLength(t *testing.T) {
 	e := newEnv(t)
-	_, ad, _ := e.makeCredential(mcOpts{rp: "example.com", user: "a"})
-	if len(ad.credID) != 252 {
-		t.Fatalf("credential ID length %d, README says 252", len(ad.credID))
+	for _, tc := range []struct{ alg, want int }{{-7, 252}, {-35, 300}} {
+		_, ad, _ := e.makeCredential(mcOpts{rp: "example.com", user: "a", params: pkParams(tc.alg)})
+		if len(ad.credID) != tc.want {
+			t.Errorf("alg %d: credential ID length %d, README says %d", tc.alg, len(ad.credID), tc.want)
+		}
+	}
+}
+
+func TestAlgorithmChoice(t *testing.T) {
+	e := newEnv(t)
+	for i, tc := range []struct {
+		params []map[string]any
+		want   int // chosen algorithm, 0 on error
+		st     Status
+	}{
+		{pkParams(-35, -7), -35, 0},
+		{pkParams(-7, -35), -7, 0},
+		{pkParams(-257, -35, -7), -35, 0},
+		{pkParams(-8, -36, -257), 0, ErrUnsupportedAlgorithm},
+		// entries of unknown types are ignored
+		{append([]map[string]any{{"type": "future"}}, pkParams(-7)...), -7, 0},
+		// every entry is checked, even after the chosen one
+		{append(pkParams(-7), map[string]any{"type": "public-key", "alg": "es256"}), 0, ErrCBORUnexpectedType},
+		{append(pkParams(-7), map[string]any{"type": "public-key"}), 0, ErrInvalidCBOR},
+		{[]map[string]any{{"alg": -7}}, 0, ErrInvalidCBOR},
+	} {
+		st, ad, _ := e.makeCredential(mcOpts{rp: "example.com", user: "a", params: tc.params})
+		if st != tc.st || ad.alg != tc.want {
+			t.Errorf("case %d: status %x alg %d, want %x %d", i, byte(st), ad.alg, byte(tc.st), tc.want)
+		}
+	}
+}
+
+func TestES384(t *testing.T) {
+	e := newEnv(t)
+	st, ad, _ := e.makeCredential(mcOpts{rp: "example.com", user: "alice", params: pkParams(-35, -7)})
+	if st != 0 || ad.alg != -35 || ad.pub.Curve != elliptic.P384() {
+		t.Fatalf("mc: st=%x alg=%d", byte(st), ad.alg)
+	}
+	st, as, _ := e.getAssertion(gaOpts{rp: "example.com", allow: [][]byte{ad.credID}}, ad.pub)
+	if st != 0 || !bytes.Equal(as.credID, ad.credID) {
+		t.Fatalf("ga: %x", byte(st))
+	}
+	if st, _, _ := e.makeCredential(mcOpts{rp: "example.com", user: "alice", params: pkParams(-35), exclude: [][]byte{ad.credID}}); st != ErrCredentialExcluded {
+		t.Fatalf("exclude: %x", byte(st))
+	}
+	_, rk, _ := e.makeCredential(mcOpts{rp: "example.com", user: "bob", rk: true, params: pkParams(-35)})
+	if st, as, _ := e.getAssertion(gaOpts{rp: "example.com"}, rk.pub); st != 0 || !bytes.Equal(as.credID, rk.credID) {
+		t.Fatalf("discoverable ga: %x", byte(st))
+	}
+	// U2F cannot reach ES384 credentials: its key handles are at most 255 bytes.
+	if len(ad.credID) <= 255 {
+		t.Fatalf("ES384 credential ID is only %d bytes", len(ad.credID))
+	}
+}
+
+func TestAlgorithmsOffered(t *testing.T) {
+	e := newEnv(t)
+	_, es384, _ := e.makeCredential(mcOpts{rp: "example.com", user: "a", params: pkParams(-35)})
+
+	e.offer(tpmkey.ES256)
+	if algs := get[[]credAlg](t, e.must(cmdGetInfo, nil), 10); fmt.Sprint(algs) != "[{-7 public-key}]" {
+		t.Fatalf("es256 only: algorithms %v", algs)
+	}
+	if st, ad, _ := e.makeCredential(mcOpts{rp: "example.com", user: "b", params: pkParams(-35, -7)}); st != 0 || ad.alg != -7 {
+		t.Fatalf("es256 only: st=%x alg=%d", byte(st), ad.alg)
+	}
+	if st, _, _ := e.makeCredential(mcOpts{rp: "example.com", user: "b", params: pkParams(-35)}); st != ErrUnsupportedAlgorithm {
+		t.Fatalf("es256 only, es384 requested: %x", byte(st))
+	}
+	// credentials created earlier keep working
+	if st, _, _ := e.getAssertion(gaOpts{rp: "example.com", allow: [][]byte{es384.credID}}, es384.pub); st != 0 {
+		t.Fatalf("existing ES384 credential: %x", byte(st))
+	}
+
+	e.offer(tpmkey.ES384)
+	if algs := get[[]credAlg](t, e.must(cmdGetInfo, nil), 10); fmt.Sprint(algs) != "[{-35 public-key}]" {
+		t.Fatalf("es384 only: algorithms %v", algs)
+	}
+	if st, ad, _ := e.makeCredential(mcOpts{rp: "example.com", user: "b", params: pkParams(-7, -35)}); st != 0 || ad.alg != -35 {
+		t.Fatalf("es384 only: st=%x alg=%d", byte(st), ad.alg)
+	}
+	if st, _, _ := e.makeCredential(mcOpts{rp: "example.com", user: "b"}); st != ErrUnsupportedAlgorithm {
+		t.Fatalf("es384 only, es256 requested: %x", byte(st))
+	}
+
+	if _, err := New(e.tpm, e.a.store, e.pres, nil); err == nil {
+		t.Fatal("authenticator without algorithms accepted")
 	}
 }

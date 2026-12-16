@@ -155,7 +155,16 @@ func credEntry(c store.Credential) (map[int]any, error) {
 	if len(c.ID) <= tagLen {
 		return nil, ErrOther
 	}
-	pub, err := tpmkey.PublicKey(c.ID[:len(c.ID)-tagLen])
+	tpmID := c.ID[:len(c.ID)-tagLen]
+	alg, err := tpmkey.Algorithm(tpmID)
+	if err != nil {
+		return nil, err
+	}
+	pub, err := tpmkey.PublicKey(tpmID)
+	if err != nil {
+		return nil, err
+	}
+	key, err := cosePublicKey(alg, pub)
 	if err != nil {
 		return nil, err
 	}
@@ -169,7 +178,7 @@ func credEntry(c store.Credential) (map[int]any, error) {
 	return map[int]any{
 		6:    u,
 		7:    map[string]any{"id": c.ID, "type": "public-key"},
-		8:    coseES256(pub),
+		8:    key,
 		0x0a: c.CredProtect,
 	}, nil
 }

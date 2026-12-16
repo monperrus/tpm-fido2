@@ -2,10 +2,11 @@
 //
 // Each credential gets a random seed. A storage primary key is derived in the
 // owner hierarchy from a template whose unique field is HKDF(seed, binding,
-// flags), and a P-256 signing key is created under it. The credential ID
-// carries the seed, the flags and the TPM-wrapped child key. Loading it under a
-// different binding (relying party, reset epoch), with altered flags, or on
-// another TPM fails, so a credential ID is useless anywhere else.
+// flags), and an ECDSA signing key (P-256 or P-384) is created under it. The
+// credential ID carries the seed, the flags and the TPM-wrapped child key.
+// Loading it under a different binding (relying party, reset epoch), with
+// altered flags, or on another TPM fails, so a credential ID is useless
+// anywhere else.
 //
 // A keyed-hash primary with a fixed template gives a TPM-resident HMAC secret,
 // used for hmac-secret and for the state encryption key.
@@ -16,9 +17,11 @@ import (
 	"crypto/ecdsa"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"math/big"
 	"sync"
@@ -39,6 +42,53 @@ const (
 // ErrInvalidCredential means the credential ID was not issued by this TPM
 // for this binding.
 var ErrInvalidCredential = errors.New("invalid credential")
+
+// Alg is a credential signature algorithm, identified by its COSE value.
+type Alg int
+
+// Credential algorithms.
+const (
+	ES256 Alg = -7  // ECDSA with P-256 and SHA-256
+	ES384 Alg = -35 // ECDSA with P-384 and SHA-384
+)
+
+// Algs lists the credential algorithms, most preferred first.
+var Algs = []Alg{ES384, ES256}
+
+type algParams struct {
+	name    string
+	desc    string
+	curve   tpm2.TPMECCCurve
+	hashAlg tpm2.TPMIAlgHash
+	newHash func() hash.Hash
+	size    int // bytes per coordinate
+}
+
+var algs = map[Alg]algParams{
+	ES256: {"es256", "ECDSA P-256 with SHA-256", tpm2.TPMECCNistP256, tpm2.TPMAlgSHA256, sha256.New, 32},
+	ES384: {"es384", "ECDSA P-384 with SHA-384", tpm2.TPMECCNistP384, tpm2.TPMAlgSHA384, sha512.New384, 48},
+}
+
+// String returns the algorithm name used on the command line, e.g. "es384".
+func (a Alg) String() string {
+	if p, ok := algs[a]; ok {
+		return p.name
+	}
+	return fmt.Sprintf("alg(%d)", int(a))
+}
+
+// Description describes the algorithm, e.g. "ECDSA P-384 with SHA-384".
+func (a Alg) Description() string { return algs[a].desc }
+
+// ParseAlg parses an algorithm name such as "es384".
+func ParseAlg(name string) (Alg, error) {
+	for _, a := range Algs {
+		if algs[a].name == name {
+			return a, nil
+		}
+	}
+	return 0, fmt.Errorf("unknown algorithm %q", name)
+}
 
 // TPM is a handle on a TPM device. It serialises all TPM commands.
 type TPM struct {
@@ -81,28 +131,30 @@ func parentTemplate(seed, binding []byte, flags byte) tpm2.TPMTPublic {
 	return t
 }
 
-var childTemplate = tpm2.TPMTPublic{
-	Type:    tpm2.TPMAlgECC,
-	NameAlg: tpm2.TPMAlgSHA256,
-	ObjectAttributes: tpm2.TPMAObject{
-		FixedTPM:            true,
-		FixedParent:         true,
-		SensitiveDataOrigin: true,
-		UserWithAuth:        true,
-		NoDA:                true,
-		SignEncrypt:         true,
-	},
-	Parameters: tpm2.NewTPMUPublicParms(tpm2.TPMAlgECC, &tpm2.TPMSECCParms{
-		Scheme: tpm2.TPMTECCScheme{
-			Scheme:  tpm2.TPMAlgECDSA,
-			Details: tpm2.NewTPMUAsymScheme(tpm2.TPMAlgECDSA, &tpm2.TPMSSigSchemeECDSA{HashAlg: tpm2.TPMAlgSHA256}),
+func childTemplate(p algParams) tpm2.TPMTPublic {
+	return tpm2.TPMTPublic{
+		Type:    tpm2.TPMAlgECC,
+		NameAlg: tpm2.TPMAlgSHA256,
+		ObjectAttributes: tpm2.TPMAObject{
+			FixedTPM:            true,
+			FixedParent:         true,
+			SensitiveDataOrigin: true,
+			UserWithAuth:        true,
+			NoDA:                true,
+			SignEncrypt:         true,
 		},
-		CurveID: tpm2.TPMECCNistP256,
-	}),
-	Unique: tpm2.NewTPMUPublicID(tpm2.TPMAlgECC, &tpm2.TPMSECCPoint{
-		X: tpm2.TPM2BECCParameter{Buffer: make([]byte, 32)},
-		Y: tpm2.TPM2BECCParameter{Buffer: make([]byte, 32)},
-	}),
+		Parameters: tpm2.NewTPMUPublicParms(tpm2.TPMAlgECC, &tpm2.TPMSECCParms{
+			Scheme: tpm2.TPMTECCScheme{
+				Scheme:  tpm2.TPMAlgECDSA,
+				Details: tpm2.NewTPMUAsymScheme(tpm2.TPMAlgECDSA, &tpm2.TPMSSigSchemeECDSA{HashAlg: p.hashAlg}),
+			},
+			CurveID: p.curve,
+		}),
+		Unique: tpm2.NewTPMUPublicID(tpm2.TPMAlgECC, &tpm2.TPMSECCPoint{
+			X: tpm2.TPM2BECCParameter{Buffer: make([]byte, p.size)},
+			Y: tpm2.TPM2BECCParameter{Buffer: make([]byte, p.size)},
+		}),
+	}
 }
 
 var hmacTemplate = tpm2.TPMTPublic{
@@ -200,6 +252,29 @@ func PublicKey(id []byte) (*ecdsa.PublicKey, error) {
 	return publicFromBytes(c.public)
 }
 
+// Algorithm returns the algorithm of a credential ID's key, read without the
+// TPM (which authenticates it at signing time).
+func Algorithm(id []byte) (Alg, error) {
+	c, err := parseCred(id)
+	if err != nil {
+		return 0, err
+	}
+	pub, err := tpm2.Unmarshal[tpm2.TPMTPublic](c.public)
+	if err != nil {
+		return 0, ErrInvalidCredential
+	}
+	parms, err := pub.Parameters.ECCDetail()
+	if err != nil {
+		return 0, ErrInvalidCredential
+	}
+	for _, a := range Algs {
+		if algs[a].curve == parms.CurveID {
+			return a, nil
+		}
+	}
+	return 0, ErrInvalidCredential
+}
+
 func publicFromBytes(b []byte) (*ecdsa.PublicKey, error) {
 	pub, err := tpm2.Unmarshal[tpm2.TPMTPublic](b)
 	if err != nil {
@@ -227,8 +302,12 @@ func (k *TPM) createParent(seed, binding []byte, flags byte) (*tpm2.CreatePrimar
 	}.Execute(k.t)
 }
 
-// NewKey creates a P-256 credential bound to binding and flags.
-func (k *TPM) NewKey(binding []byte, flags byte) ([]byte, *ecdsa.PublicKey, error) {
+// NewKey creates a credential key for alg bound to binding and flags.
+func (k *TPM) NewKey(alg Alg, binding []byte, flags byte) ([]byte, *ecdsa.PublicKey, error) {
+	p, ok := algs[alg]
+	if !ok {
+		return nil, nil, fmt.Errorf("unsupported algorithm %v", alg)
+	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
 
@@ -244,7 +323,7 @@ func (k *TPM) NewKey(binding []byte, flags byte) ([]byte, *ecdsa.PublicKey, erro
 
 	rsp, err := tpm2.Create{
 		ParentHandle: tpm2.NamedHandle{Handle: parent.ObjectHandle, Name: parent.Name},
-		InPublic:     tpm2.New2B(childTemplate),
+		InPublic:     tpm2.New2B(childTemplate(p)),
 	}.Execute(k.t)
 	if err != nil {
 		return nil, nil, fmt.Errorf("Create: %w", err)
@@ -298,10 +377,25 @@ func (k *TPM) load(id, binding []byte) (*tpm2.NamedHandle, error) {
 	return &tpm2.NamedHandle{Handle: rsp.ObjectHandle, Name: rsp.Name}, nil
 }
 
-// Sign signs a SHA-256 digest with the credential key and returns an ASN.1
-// DER ECDSA signature. It returns ErrInvalidCredential when the ID does not
-// belong to this TPM and binding.
-func (k *TPM) Sign(id, binding, digest []byte) ([]byte, error) {
+// Sign hashes msg with the credential key's hash (SHA-256 for ES256, SHA-384
+// for ES384) and signs it, returning an ASN.1 DER ECDSA signature. It returns
+// ErrInvalidCredential when the ID does not belong to this TPM and binding.
+func (k *TPM) Sign(id, binding, msg []byte) ([]byte, error) {
+	alg, err := Algorithm(id)
+	if err != nil {
+		return nil, err
+	}
+	h := algs[alg].newHash()
+	h.Write(msg)
+	return k.SignDigest(id, binding, h.Sum(nil))
+}
+
+// SignDigest is Sign for a digest already made with the key's hash.
+func (k *TPM) SignDigest(id, binding, digest []byte) ([]byte, error) {
+	alg, err := Algorithm(id)
+	if err != nil {
+		return nil, err
+	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	h, err := k.load(id, binding)
@@ -314,7 +408,7 @@ func (k *TPM) Sign(id, binding, digest []byte) ([]byte, error) {
 		Digest:    tpm2.TPM2BDigest{Buffer: digest},
 		InScheme: tpm2.TPMTSigScheme{
 			Scheme:  tpm2.TPMAlgECDSA,
-			Details: tpm2.NewTPMUSigScheme(tpm2.TPMAlgECDSA, &tpm2.TPMSSchemeHash{HashAlg: tpm2.TPMAlgSHA256}),
+			Details: tpm2.NewTPMUSigScheme(tpm2.TPMAlgECDSA, &tpm2.TPMSSchemeHash{HashAlg: algs[alg].hashAlg}),
 		},
 		Validation: tpm2.TPMTTKHashCheck{Tag: tpm2.TPMSTHashCheck, Hierarchy: tpm2.TPMRHNull},
 	}.Execute(k.t)
@@ -331,6 +425,26 @@ func (k *TPM) Sign(id, binding, digest []byte) ([]byte, error) {
 		b.AddASN1BigInt(new(big.Int).SetBytes(sig.SignatureS.Buffer))
 	})
 	return b.Bytes()
+}
+
+// Supports reports whether the TPM accepts keys for alg, as answered by
+// TPM2_TestParms: a TPM response code means no, other errors are returned.
+func (k *TPM) Supports(alg Alg) (bool, error) {
+	p, ok := algs[alg]
+	if !ok {
+		return false, nil
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	_, err := tpm2.TestParms{Parameters: tpm2.TPMTPublicParms{
+		Type:       tpm2.TPMAlgECC,
+		Parameters: childTemplate(p).Parameters,
+	}}.Execute(k.t)
+	var rc tpm2.TPMRC
+	if errors.As(err, &rc) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // HMAC computes HMAC-SHA256 of data with the TPM-resident master secret,
